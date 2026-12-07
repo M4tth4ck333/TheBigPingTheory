@@ -1,10 +1,21 @@
 {
   "manifest_version": 3,
-  "name": "TheBigPingTheory",
-  "version": "1.0.0",
-  "description": "Interactive network protocol visualization and analysis.",
+  "name": "TheBigPingTheory // v1rtu4lyz1um",
+  "version": "0.1.0",
+  "description": "Lokale Web-OS- und Heimserver-Steuerung für Kernel Gateway, QEMU, Graph-Nodes und ReactPy.",
   "action": {
     "default_popup": "popup.html",
-    "default_title": "TheBigPingTheory"
-  }
+    "default_title": "TheBigPingTheory Core"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": [
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ]
 }
