@@ -1,4 +1,4 @@
-# plugins/jan_eye_report_viewer.py
+# plugins/pluginmgr.py
 
 import tkinter as tk
 from tkinter import ttk
