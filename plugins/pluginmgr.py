@@ -1,24 +1,12 @@
 from __future__ import annotations
 
 import base64
-import cmath
-import datetime
 import hashlib
 import json
 import math
 import tkinter as tk
 from tkinter import ttk
 from typing import Any
-
-from sqlalchemy.exc import SQLAlchemyError
-
-try:
-  from db_manager_updated import DBManager, CodeAnalysisReport, Module, FileHash
-except ImportError:
-  DBManager = None  # type: ignore[assignment,misc]
-  CodeAnalysisReport = None  # type: ignore[assignment,misc]
-  Module = None  # type: ignore[assignment,misc]
-  FileHash = None  # type: ignore[assignment,misc]
 
 HEX_PALETTE: dict[str, str] = {
     "0": "#0D1117",
@@ -38,6 +26,8 @@ HEX_PALETTE: dict[str, str] = {
     "E": "#7EE787",
     "F": "#F0F6FC",
 }
+
+GOLDEN_ANGLE = math.pi * (3.0 - math.sqrt(5.0))
 
 
 def canonicalize_dom_graph(node: Any) -> str:
@@ -68,78 +58,174 @@ def canonicalize_dom_graph(node: Any) -> str:
   return json.dumps(node, sort_keys=True, ensure_ascii=False)
 
 
+def flatten_dom_nodes(
+    node: Any, depth: int = 0
+) -> list[tuple[int, str, str]]:
+  """Flacht einen DOM-Baum zu (Tiefe, Label, Teil-Hash) ab."""
+  entries: list[tuple[int, str, str]] = []
+  if isinstance(node, dict):
+    label = str(node.get("tag", node.get("name", "node")))
+    sub_hash = hashlib.sha256(
+        canonicalize_dom_graph(node).encode("utf-8")
+    ).hexdigest()
+    entries.append((depth, label, sub_hash))
+    for child in node.get("children", []):
+      entries.extend(flatten_dom_nodes(child, depth + 1))
+  elif isinstance(node, (list, tuple)):
+    for item in node:
+      entries.extend(flatten_dom_nodes(item, depth))
+  else:
+    sub_hash = hashlib.sha256(
+        canonicalize_dom_graph(node).encode("utf-8")
+    ).hexdigest()
+    entries.append((depth, str(node), sub_hash))
+  return entries
+
+
 def hash_dom_graph_b64_b16(dom_graph: Any) -> dict[str, str]:
-  """Berechnet SHA-256, Base64 und Base16 (kombiniert über Base64 -> Base16)."""
+  """Berechnet SHA-256, Base64 und Base16 (Base64 -> Base16)."""
   canonical = canonicalize_dom_graph(dom_graph)
   digest_bytes = hashlib.sha256(canonical.encode("utf-8")).digest()
-  sha256_hex = digest_bytes.hex().upper()
   b64_str = base64.b64encode(digest_bytes).decode("ascii")
   b64_x_b16_hex = b64_str.encode("ascii").hex().upper()
   return {
       "canonical": canonical,
-      "sha256_hex": sha256_hex,
+      "sha256_hex": digest_bytes.hex().upper(),
       "base64": b64_str,
       "b64_x_b16_hex": b64_x_b16_hex,
   }
 
 
-def complex_log_spiral_points(
+def _tetrahedron_vertices() -> list[tuple[float, float, float]]:
+  """Vier Eckpunkte eines regulären Tetraeders im Raum."""
+  return [
+      (1.0, 1.0, 1.0),
+      (1.0, -1.0, -1.0),
+      (-1.0, 1.0, -1.0),
+      (-1.0, -1.0, 1.0),
+  ]
+
+
+def _rotate_3d(
+    pt: tuple[float, float, float], yaw: float, pitch: float
+) -> tuple[float, float, float]:
+  """Rotiert einen 3D-Punkt um Y- und X-Achse."""
+  x, y, z = pt
+  cy, sy = math.cos(yaw), math.sin(yaw)
+  x1 = x * cy + z * sy
+  z1 = -x * sy + z * cy
+
+  cp, sp = math.cos(pitch), math.sin(pitch)
+  y2 = y * cp - z1 * sp
+  z2 = y * sp + z1 * cp
+  return (x1, y2, z2)
+
+
+def _project_3d(
+    pt: tuple[float, float, float],
+    cx: float,
+    cy: float,
+    scale: float,
+    yaw: float = 0.65,
+    pitch: float = 0.42,
+) -> tuple[float, float, float]:
+  """Projiziert einen Punkt im Tetraeder auf 2D-Canvas-Koordinaten."""
+  rx, ry, rz = _rotate_3d(pt, yaw, pitch)
+  perspective = 1.0 / (1.0 - rz * 0.16)
+  px = cx + rx * scale * perspective
+  py = cy - ry * scale * perspective
+  return (px, py, rz)
+
+
+def fibonacci_tetrahedron_points(
     stream_hex: str,
-    scale: float = 16.0,
-    growth: float = 0.08,
-    step_angle: float = 0.42,
-) -> list[complex]:
-  """Bildet einen Hex-Stream (Base64 x Base16) auf eine logarithmische Spirale in C ab."""
-  points: list[complex] = []
-  growth_factor = cmath.exp(complex(growth, step_angle))
-  for idx, ch in enumerate(stream_hex):
-    nibble = int(ch, 16)
-    radius_mod = 0.65 + (nibble / 15.0) * 0.75
-    z = scale * radius_mod * (growth_factor ** (idx + 1))
-    points.append(z)
+    dom_nodes: list[tuple[int, str, str]],
+    count: int = 72,
+) -> list[dict[str, Any]]:
+  """Erzeugt Fibonacci-Spiralpunkte innerhalb des Tetraeders mit Base64xBase16-Farben."""
+  verts = _tetrahedron_vertices()
+  total = max(1, min(count, len(stream_hex)))
+  max_depth = max([d for d, _, _ in dom_nodes] or [1])
+  points: list[dict[str, Any]] = []
+
+  for i in range(total):
+    nib = stream_hex[i % len(stream_hex)]
+    nibble_val = int(nib, 16)
+    t = i / max(1, total - 1)
+
+    # Fibonacci-Winkel und spiralförmige Verteilung über Tetraeder-Sektoren
+    theta = i * GOLDEN_ANGLE
+    radial = (0.2 + 0.65 * (nibble_val / 15.0)) * math.sqrt(t + 0.08)
+    vx = radial * math.cos(theta)
+    vy = (t * 2.0 - 1.0) * 0.72
+    vz = radial * math.sin(theta)
+
+    # Baryzentrisch leicht an einen der 4 Tetraeder-Eckpunkte koppeln
+    corner = verts[i % 4]
+    blend = 0.25 + 0.25 * (nibble_val / 15.0)
+    px = (1.0 - blend) * vx + blend * corner[0]
+    py = (1.0 - blend) * vy + blend * corner[1]
+    pz = (1.0 - blend) * vz + blend * corner[2]
+
+    dom_label = ""
+    if dom_nodes:
+      d_idx = i % len(dom_nodes)
+      depth, tag, _ = dom_nodes[d_idx]
+      dom_label = f"{tag}(d={depth}/{max_depth})"
+
+    points.append({
+        "index": i,
+        "nibble": nib,
+        "color": HEX_PALETTE[nib],
+        "coord3d": (px, py, pz),
+        "label": dom_label,
+    })
+
   return points
 
 
-class DomSpiralHashCanvas(ttk.Frame):
-  """Visualisiert DOM-Graphen, Base64xBase16-Farbcodes und QR-Logarithmus-Spirale."""
+class DomFibonacciTetrahedronCanvas(ttk.Frame):
+  """Wandelt DOM-Graph + Base64xBase16-Hash über Fibonacci-Spirale in ein Tetraeder."""
 
   def __init__(
       self, parent: tk.Misc, dom_graph: Any | None = None, **kwargs: Any
   ) -> None:
     super().__init__(parent, padding="8", **kwargs)
+    self.yaw = 0.65
+    self.pitch = 0.42
     self.dom_graph = dom_graph or {
         "tag": "div",
-        "attrs": {"id": "app-shell", "role": "main"},
+        "attrs": {"id": "root", "engine": "dom2orm2oop"},
         "children": [
-            {"tag": "header", "attrs": {"class": "bar"}, "text": "v1rtu4lyz1um"},
+            {"tag": "header", "text": "v1rtu4lyz1um"},
             {
-                "tag": "section",
-                "attrs": {"data-engine": "dom2orm2oop"},
+                "tag": "main",
                 "children": [
+                    {"tag": "graph", "text": "tetra-fib"},
                     {"tag": "node", "text": "QEMU"},
-                    {"tag": "node", "text": "Graph"},
+                    {"tag": "node", "text": "Scan"},
                 ],
             },
         ],
     }
 
-    top_bar = tk.Frame(self, bg="#161B22")
-    top_bar.pack(fill=tk.X, pady=(0, 6))
+    bar = tk.Frame(self, bg="#161B22")
+    bar.pack(fill=tk.X, pady=(0, 6))
 
-    self.hash_label = tk.Label(
-        top_bar,
-        text="DOM Hash (B64xB16): -",
+    self.info_label = tk.Label(
+        bar,
+        text="DOM -> Fibonacci -> Tetraeder (B64xB16)",
         fg="#79C0FF",
         bg="#161B22",
         font=("Consolas", 9, "bold"),
         anchor=tk.W,
     )
-    self.hash_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6, pady=4)
+    self.info_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6, pady=4)
 
-    render_btn = tk.Button(
-        top_bar,
-        text="Spirale neu rendern",
-        command=self.render_dom_graph,
+    rot_btn = tk.Button(
+        bar,
+        text="Drehen (+30°)",
+        command=self.rotate_step,
         bg="#238636",
         fg="#FFFFFF",
         font=("Consolas", 9, "bold"),
@@ -147,12 +233,12 @@ class DomSpiralHashCanvas(ttk.Frame):
         padx=8,
         pady=3,
     )
-    render_btn.pack(side=tk.RIGHT, padx=6, pady=4)
+    rot_btn.pack(side=tk.RIGHT, padx=6, pady=4)
 
     self.canvas = tk.Canvas(
         self,
-        width=520,
-        height=320,
+        width=540,
+        height=360,
         bg="#0D1117",
         highlightthickness=1,
         highlightbackground="#30363D",
@@ -161,128 +247,91 @@ class DomSpiralHashCanvas(ttk.Frame):
 
     self.render_dom_graph(self.dom_graph)
 
-  def _draw_qr_finder(
-      self, cx: float, cy: float, cell: float, accent: str
-  ) -> None:
-    """Zeichnet QR-artige Ausrichtungs-/Finder-Rahmen um die Spirale."""
-    outer = cell * 3.5
-    inner = cell * 1.4
-    self.canvas.create_rectangle(
-        cx - outer, cy - outer, cx + outer, cy + outer, outline=accent, width=2
-    )
-    self.canvas.create_rectangle(
-        cx - inner,
-        cy - inner,
-        cx + inner,
-        cy + inner,
-        fill=accent,
-        outline="",
-    )
+  def rotate_step(self) -> None:
+    self.yaw += math.radians(30.0)
+    self.pitch += math.radians(12.0)
+    self.render_dom_graph(self.dom_graph)
 
-  def render_dom_graph(self, dom_graph: Any | None = None) -> dict[str, str]:
+  def render_dom_graph(self, dom_graph: Any | None = None) -> dict[str, Any]:
     if dom_graph is not None:
       self.dom_graph = dom_graph
 
-    info = hash_dom_graph_b64_b16(self.dom_graph)
-    b64_x_b16 = info["b64_x_b16_hex"]
-    self.hash_label.config(
+    digest = hash_dom_graph_b64_b16(self.dom_graph)
+    b64_x_b16 = digest["b64_x_b16_hex"]
+    dom_nodes = flatten_dom_nodes(self.dom_graph)
+    spiral_pts = fibonacci_tetrahedron_points(b64_x_b16, dom_nodes, count=72)
+
+    self.info_label.config(
         text=(
-            f"B64: {info['base64'][:16]}... | "
-            f"B64xB16: {b64_x_b16[:20]}... ({len(b64_x_b16)} nibbles)"
+            f"Nodes: {len(dom_nodes)} | B64xB16: {b64_x_b16[:18]}... | "
+            f"Tetra-Pts: {len(spiral_pts)}"
         )
     )
 
     self.canvas.delete("all")
-    w = int(self.canvas.winfo_reqwidth() or 520)
-    h = int(self.canvas.winfo_reqheight() or 320)
+    w = int(self.canvas.winfo_reqwidth() or 540)
+    h = int(self.canvas.winfo_reqheight() or 360)
+    cx, cy = w * 0.5, h * 0.52
+    scale = min(w, h) * 0.28
 
-    # Linke Hälfte: QR-Raster + logarithmische Spirale im komplexen Raum
-    qr_cx = w * 0.34
-    qr_cy = h * 0.50
-    cell = max(4.0, min(w, h) * 0.022)
+    # 1. Tetraeder-Kanten (4 Eckpunkte -> 6 Kanten)
+    verts = _tetrahedron_vertices()
+    proj_verts = [
+        _project_3d(v, cx, cy, scale, self.yaw, self.pitch) for v in verts
+    ]
+    edges = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
+    for i, j in edges:
+      x1, y1, _ = proj_verts[i]
+      x2, y2, _ = proj_verts[j]
+      self.canvas.create_line(
+          x1, y1, x2, y2, fill="#30363D", width=2, dash=(4, 3)
+      )
 
-    # Leichter QR-Matrix-Rahmen (11x11 Zellen)
-    grid_n = 11
-    start_x = qr_cx - (grid_n * cell) / 2.0
-    start_y = qr_cy - (grid_n * cell) / 2.0
-    for r in range(grid_n):
-      for c in range(grid_n):
-        idx = (r * grid_n + c) % len(b64_x_b16)
-        nib = b64_x_b16[idx]
-        color = HEX_PALETTE[nib]
-        x0 = start_x + c * cell
-        y0 = start_y + r * cell
-        self.canvas.create_rectangle(
-            x0, y0, x0 + cell - 1, y0 + cell - 1, outline="#161B22", fill=""
-        )
-        if int(nib, 16) % 2 == 1:
-          self.canvas.create_oval(
-              x0 + 1, y0 + 1, x0 + cell - 1, y0 + cell - 1, fill=color, outline=""
-          )
-
-    lead_color = HEX_PALETTE[b64_x_b16[0]]
-    self._draw_qr_finder(
-        start_x + cell, start_y + cell, cell * 0.45, lead_color
-    )
-
-    # Logarithmische Spirale z(k) = Re(z) + i*Im(z)
-    points = complex_log_spiral_points(
-        b64_x_b16[:96],
-        scale=min(w, h) * 0.032,
-        growth=0.045,
-        step_angle=0.45,
-    )
-    coords: list[tuple[float, float, str]] = []
-    for z in points:
-      px = qr_cx + z.real
-      py = qr_cy - z.imag
-      coords.append((px, py, ""))
-
-    for idx, ch in enumerate(b64_x_b16[: len(points)]):
-      color = HEX_PALETTE[ch]
-      px, py, _ = coords[idx]
-      if idx > 0:
-        prev_x, prev_y, _ = coords[idx - 1]
-        self.canvas.create_line(
-            prev_x, prev_y, px, py, fill=color, width=2, smooth=True
-        )
-      dot_r = 2.5 + (int(ch, 16) / 15.0) * 3.0
+    for idx, (vx, vy, _) in enumerate(proj_verts):
       self.canvas.create_oval(
-          px - dot_r,
-          py - dot_r,
-          px + dot_r,
-          py + dot_r,
-          fill=color,
-          outline="",
+          vx - 4, vy - 4, vx + 4, vy + 4, fill="#8B949E", outline=""
+      )
+      self.canvas.create_text(
+          vx + 6,
+          vy - 6,
+          text=f"V{idx}",
+          fill="#8B949E",
+          font=("Consolas", 8),
+          anchor=tk.NW,
       )
 
-    # Rechte Seite: Farbleiste der Base64 x Base16 Nibbles
-    swatch_x0 = w * 0.68
-    swatch_w = max(18.0, w * 0.26)
-    sample = b64_x_b16[:48]
-    step_y = max(4.0, (h - 24.0) / max(1, len(sample)))
-    self.canvas.create_text(
-        swatch_x0,
-        10,
-        text="Base64 x Base16 Palette",
-        fill="#8B949E",
-        font=("Consolas", 8),
-        anchor=tk.NW,
-    )
-    for i, ch in enumerate(sample):
-      y0 = 24.0 + i * step_y
-      col = HEX_PALETTE[ch]
-      self.canvas.create_rectangle(
-          swatch_x0, y0, swatch_x0 + swatch_w, y0 + step_y - 1, fill=col, outline=""
+    # 2. Fibonacci-Spirale im Tetraeder (farbmoduliert über Base64 x Base16)
+    projected_spiral: list[tuple[float, float, float, dict[str, Any]]] = []
+    for item in spiral_pts:
+      px, py, pz = _project_3d(
+          item["coord3d"], cx, cy, scale, self.yaw, self.pitch
       )
-      if i % 4 == 0:
+      projected_spiral.append((px, py, pz, item))
+
+    for idx in range(1, len(projected_spiral)):
+      x1, y1, _, _ = projected_spiral[idx - 1]
+      x2, y2, _, cur = projected_spiral[idx]
+      self.canvas.create_line(
+          x1, y1, x2, y2, fill=cur["color"], width=2, smooth=True
+      )
+
+    for idx, (px, py, pz, item) in enumerate(projected_spiral):
+      r = max(2.2, 4.2 + pz * 0.9)
+      self.canvas.create_oval(
+          px - r, py - r, px + r, py + r, fill=item["color"], outline="#0D1117"
+      )
+      if item["label"] and idx % 8 == 0:
         self.canvas.create_text(
-            swatch_x0 + swatch_w + 6,
-            y0,
-            text=f"{ch} ({int(ch, 16):04b})",
+            px + r + 3,
+            py,
+            text=item["label"],
             fill="#C9D1D9",
             font=("Consolas", 7),
-            anchor=tk.NW,
+            anchor=tk.W,
         )
 
-    return info
+    return {
+        "digest": digest,
+        "dom_nodes": len(dom_nodes),
+        "points": spiral_pts,
+    }
