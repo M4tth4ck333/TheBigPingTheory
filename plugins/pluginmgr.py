@@ -1,301 +1,288 @@
-# plugins/pluginmgr.py
+from __future__ import annotations
 
+import base64
+import cmath
+import datetime
+import hashlib
+import json
+import math
 import tkinter as tk
 from tkinter import ttk
-from sqlalchemy.exc import SQLAlchemyError # Muss für die Fehlerbehandlung importiert werden
+from typing import Any
 
-# --- Annahmen ---
-# Da die Basisklasse nicht definiert ist, wird hier eine Minimal-Definition für den Testlauf angenommen
-class GUIStreamPluginBase(object):
-    def __init__(self):
-        self.gui_frame = None
-    def create_gui(self, parent):
-        self.gui_frame = ttk.Frame(parent, padding="10 10 10 10")
-        self.gui_frame.columnconfigure(0, weight=1)
-        return self.gui_frame
+from sqlalchemy.exc import SQLAlchemyError
 
-# Importieren Sie den DBManager und Modelle
-# ANMERKUNG: db_manager_updated.py MUSS die Klassen DBManager, CodeAnalysisReport, Module, FileHash enthalten.
-from db_manager_updated import DBManager, CodeAnalysisReport, Module, FileHash 
+try:
+  from db_manager_updated import DBManager, CodeAnalysisReport, Module, FileHash
+except ImportError:
+  DBManager = None  # type: ignore[assignment,misc]
+  CodeAnalysisReport = None  # type: ignore[assignment,misc]
+  Module = None  # type: ignore[assignment,misc]
+  FileHash = None  # type: ignore[assignment,misc]
 
-
-class JanEyeReportViewer(GUIStreamPluginBase):
-    name = "Jan's Eye Reports"
-    type = "analysis"
-    stream_type = "report"
-    description = "Zeigt Code-Analyseberichte von Jan's Eye an."
-    author = "m4tt~h4ck"
-    version = "1.0"
-
-    def __init__(self):
-        super().__init__() # KORREKTUR: Falsche Syntax entfernt
-        self.db_manager = DBManager() # Instanz des DBManager
-        self.reports = [] # Liste zum Speichern der abgerufenen Berichte
-
-    def create_gui(self, parent):
-        """
-        Erstellt die GUI-Elemente für das Jan's Eye Report Viewer Plugin.
-        """
-        frame = super().create_gui(parent) # Basis-Frame von GUIStreamPluginBase
-        
-        # --- Titel-Label ---
-        self.title_label = tk.Label(frame, text="Jan's Eye Code-Analyseberichte:", 
-                                    fg="#FFD700", bg="#222222", font=("Consolas", 14, "bold"))
-        self.title_label.pack(pady=(10, 5), fill=tk.X)
-
-        # --- Treeview Container und Scrollbar ---
-        tree_frame = tk.Frame(frame)
-        tree_frame.pack(padx=10, pady=5, fill=tk.BOTH, expand=True)
-
-        self.report_tree = ttk.Treeview(tree_frame, 
-                                        columns=("ID", "Module", "File", "Status", "Time", "Summary"), 
-                                        show="headings", 
-                                        height=10)
-        
-        # Scrollbar für die Treeview
-        scrollbar = ttk.Scrollbar(tree_frame, orient="vertical", command=self.report_tree.yview)
-        self.report_tree.configure(yscrollcommand=scrollbar.set)
-        
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-        self.report_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-
-        # Spaltenüberschriften definieren
-        self.report_tree.heading("ID", text="ID", anchor=tk.W)
-        self.report_tree.heading("Module", text="Modul", anchor=tk.W)
-        self.report_tree.heading("File", text="Datei", anchor=tk.W)
-        self.report_tree.heading("Status", text="Status", anchor=tk.W)
-        self.report_tree.heading("Time", text="Zeit", anchor=tk.W)
-        self.report_tree.heading("Summary", text="Zusammenfassung", anchor=tk.W)
-
-        # Spaltenbreiten anpassen
-        self.report_tree.column("ID", width=40, stretch=tk.NO)
-        self.report_tree.column("Module", width=120, stretch=tk.NO)
-        self.report_tree.column("File", width=120, stretch=tk.NO)
-        self.report_tree.column("Status", width=80, stretch=tk.NO)
-        self.report_tree.column("Time", width=150, stretch=tk.NO)
-        self.report_tree.column("Summary", width=300, stretch=tk.YES)
-
-        # --- Detailansicht ---
-        self.detail_label = tk.Label(frame, text="Detaillierte Findings:", 
-                                     fg="#00FFFF", bg="#222222", font=("Consolas", 11))
-        self.detail_label.pack(pady=(10, 2), fill=tk.X)
-        
-        self.detail_text = tk.Text(frame, bg="#181818", fg="#FFFFFF", height=8, width=80, 
-                                   state="disabled", font=("Consolas", 10))
-        self.detail_text.pack(padx=10, pady=(0,10), fill=tk.BOTH, expand=True)
-
-        # Bindung für die Auswahl in der Treeview
-        self.report_tree.bind("<<TreeviewSelect>>", self.on_report_select)
-
-        # --- Refresh Button ---
-        self.refresh_button = tk.Button(frame, text="Berichte aktualisieren", 
-                                        command=self.update_gui, 
-                                        bg="#0066CC", fg="white", font=("Consolas", 10, "bold"),
-                                        relief=tk.RAISED, bd=2, padx=5, pady=2)
-        self.refresh_button.pack(pady=5)
-
-        return frame
-
-    def update_gui(self, data=None):
-        """
-        Aktualisiert die Anzeige der Berichte in der GUI.
-        """
-        self.report_tree.delete(*self.report_tree.get_children()) # Vorherige Einträge löschen
-        
-        # Abrufen der Berichte und Vorladen der Daten
-        self.reports = self.db_manager.get_code_analysis_reports(limit=50) 
-
-        if not self.reports:
-            self.report_tree.insert("", tk.END, values=("", "", "", "", "", "Keine Berichte gefunden."))
-            return
-
-        # Vordefinieren von Dictionaries für effizienteres Nachschlagen
-        module_cache = {}
-        file_cache = {}
-
-        for report in self.reports:
-            module_name = "N/A"
-            file_name = "N/A"
-            
-            # --- Modulnamen abrufen (mit Caching) ---
-            if report.module_id:
-                if report.module_id not in module_cache:
-                    session = self.db_manager.get_session() 
-                    try:
-                        module = session.query(Module).filter_by(id=report.module_id).first()
-                        module_cache[report.module_id] = module.name if module else "N/A"
-                    except SQLAlchemyError as e:
-                        print(f"Fehler beim Abrufen des Moduls für Bericht {report.id}: {e}")
-                        module_cache[report.module_id] = "N/A"
-                    finally:
-                        session.close()
-                module_name = module_cache[report.module_id]
-            
-            # --- Dateinamen abrufen (mit Caching) ---
-            if report.file_hash_id:
-                if report.file_hash_id not in file_cache:
-                    session = self.db_manager.get_session()
-                    try:
-                        file_hash_entry = session.query(FileHash).filter_by(id=report.file_hash_id).first()
-                        file_cache[report.file_hash_id] = file_hash_entry.filename if file_hash_entry else "N/A"
-                    except SQLAlchemyError as e:
-                        print(f"Fehler beim Abrufen des FileHash für Bericht {report.id}: {e}")
-                        file_cache[report.file_hash_id] = "N/A"
-                    finally:
-                        session.close()
-                file_name = file_cache[report.file_hash_id]
-
-            # Eintrag in die Treeview
-            self.report_tree.insert("", tk.END, 
-                                    values=(report.id, module_name, file_name, report.status, 
-                                            report.analysis_time.strftime('%Y-%m-%d %H:%M:%S'), 
-                                            report.summary))
-
-        # Detailansicht leeren
-        self.detail_text.config(state="normal")
-        self.detail_text.delete(1.0, tk.END)
-        self.detail_text.config(state="disabled")
-
-    def on_report_select(self, event):
-        """
-        Wird aufgerufen, wenn ein Bericht in der Treeview ausgewählt wird.
-        Zeigt die detaillierten Findings an.
-        """
-        selected_item = self.report_tree.focus()
-        if not selected_item:
-            return
-
-        item_values = self.report_tree.item(selected_item, 'values')
-        if not item_values:
-            return
-
-        try:
-            report_id = int(item_values[0]) # Die ID des ausgewählten Berichts
-        except ValueError:
-            return # Abbruch, wenn die ID keine gültige Zahl ist
-
-        # Den vollständigen Bericht aus der Liste der abgerufenen Berichte finden
-        selected_report = next((r for r in self.reports if r.id == report_id), None)
-
-        self.detail_text.config(state="normal")
-        self.detail_text.delete(1.0, tk.END)
-        
-        if selected_report and selected_report.findings:
-            findings_str = ""
-            # Annahme: findings ist eine Liste von Dictionaries
-            for finding in selected_report.findings:
-                # Sicherstellen, dass die Keys vorhanden sind
-                findings_str += f"Type: {finding.get('type', 'N/A')}\n"
-                findings_str += f"Location: {finding.get('location', 'N/A')}\n"
-                findings_str += f"Detail: {finding.get('detail', 'N/A')}\n\n"
-            
-            self.detail_text.insert(tk.END, findings_str.strip())
-        else:
-            self.detail_text.insert(tk.END, "Keine detaillierten Findings verfügbar.")
-
-        self.detail_text.config(state="disabled")
-
-    def run(self, **kwargs):
-        """
-        Startet das Plugin und aktualisiert die GUI.
-        """
-        if self.gui_frame:
-            self.update_gui()
+HEX_PALETTE: dict[str, str] = {
+    "0": "#0D1117",
+    "1": "#1F6FEB",
+    "2": "#2EA043",
+    "3": "#39D353",
+    "4": "#58A6FF",
+    "5": "#79C0FF",
+    "6": "#A371F7",
+    "7": "#D2A8FF",
+    "8": "#F78166",
+    "9": "#FFA657",
+    "A": "#E3B341",
+    "B": "#F2CC60",
+    "C": "#FF7B72",
+    "D": "#56D364",
+    "E": "#7EE787",
+    "F": "#F0F6FC",
+}
 
 
-# --- Beispiel für die Einbindung in die Hauptanwendung (für Testzwecke) ---
-if __name__ == "__main__":
-    
-    # --- DUMMY DBManager und MODELLE (NUR FÜR DEN TESTLAUF) ---
-    # Ersetzen Sie dies durch Ihre tatsächliche db_manager_updated.py
-    
-    class DummyModule:
-        def __init__(self, id, name):
-            self.id = id
-            self.name = name
-
-    class DummyFileHash:
-        def __init__(self, id, filename):
-            self.id = id
-            self.filename = filename
-
-    class DummyReport:
-        def __init__(self, id, module_id, file_hash_id, status, summary, findings):
-            self.id = id
-            self.module_id = module_id
-            self.file_hash_id = file_hash_id
-            self.status = status
-            self.summary = summary
-            self.findings = findings
-            self.analysis_time = datetime.datetime.now()
-
-    class DummyDBManager:
-        def __init__(self):
-            self.modules = {1: DummyModule(1, "core_system"), 2: DummyModule(2, "network_scanner")}
-            self.files = {1: DummyFileHash(1, "main_loop.py"), 2: DummyFileHash(2, "packet_parser.py")}
-            self.reports = [
-                DummyReport(1, 1, 1, "completed", "Kritische Schwachstelle in Auth-Logik.", [
-                    {"type": "vulnerability", "location": "auth.py:45", "detail": "SQL Injection in Login-Funktion"}
-                ]),
-                DummyReport(2, 2, 2, "in_progress", "Analyse des Scanners läuft.", [
-                    {"type": "potential_dos", "location": "scanner.py:120", "detail": "Unbegrenzte Schleife"}
-                ]),
-                DummyReport(3, None, 1, "failed", "Analyse von main_loop.py fehlgeschlagen.", [
-                    {"type": "error", "location": "main_loop.py:10", "detail": "Unexpected indent"}
-                ]),
-            ]
-
-        def get_session(self): return self # Simuliert eine Session
-        def close(self): pass
-
-        def query(self, model):
-            class DummyQuery:
-                def filter_by(self, id):
-                    if model == Module:
-                        return self
-                    elif model == FileHash:
-                        return self
-                    return self
-                def first(self):
-                    if model == Module:
-                        return self.modules.get(id, None)
-                    elif model == FileHash:
-                        return self.files.get(id, None)
-                    return None
-            return DummyQuery()
-
-        def get_code_analysis_reports(self, limit=50):
-            return self.reports[:limit]
-        
-        # Vereinfachte Methoden für den __main__ Block
-        def get_module_by_name(self, name): return self.modules.get(1 if name == "core_system" else 2)
-        def add_module(self, **kwargs): pass
-        def get_file_hash_by_filename(self, name): return self.files.get(1 if name == "main_loop.py" else 2)
-        def add_file_hash(self, **kwargs): pass
-        def add_code_analysis_report(self, **kwargs): pass
+def canonicalize_dom_graph(node: Any) -> str:
+  """Erzeugt eine deterministische kanonische Darstellung eines DOM-Graphen."""
+  if isinstance(node, dict):
+    tag = str(node.get("tag", node.get("name", "node")))
+    attrs = node.get("attrs", {})
+    sorted_attrs = {
+        str(k): str(v)
+        for k, v in sorted(attrs.items(), key=lambda item: str(item[0]))
+    }
+    text = str(node.get("text", ""))
+    children = node.get("children", [])
+    norm_children = [canonicalize_dom_graph(child) for child in children]
+    payload = {
+        "tag": tag,
+        "attrs": sorted_attrs,
+        "text": text,
+        "children": norm_children,
+    }
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False)
+  if isinstance(node, (list, tuple)):
+    return json.dumps(
+        [canonicalize_dom_graph(item) for item in node],
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+  return json.dumps(node, sort_keys=True, ensure_ascii=False)
 
 
-    # Ersetzen der tatsächlichen Imports durch Dummys für den Testfall
-    from datetime import datetime
-    CodeAnalysisReport = DummyReport
-    Module = DummyModule
-    FileHash = DummyFileHash
-    DBManager = DummyDBManager
+def hash_dom_graph_b64_b16(dom_graph: Any) -> dict[str, str]:
+  """Berechnet SHA-256, Base64 und Base16 (kombiniert über Base64 -> Base16)."""
+  canonical = canonicalize_dom_graph(dom_graph)
+  digest_bytes = hashlib.sha256(canonical.encode("utf-8")).digest()
+  sha256_hex = digest_bytes.hex().upper()
+  b64_str = base64.b64encode(digest_bytes).decode("ascii")
+  b64_x_b16_hex = b64_str.encode("ascii").hex().upper()
+  return {
+      "canonical": canonical,
+      "sha256_hex": sha256_hex,
+      "base64": b64_str,
+      "b64_x_b16_hex": b64_x_b16_hex,
+  }
 
-    # --- START DES TESTLAUFS ---
-    root = tk.Tk()
-    root.title("Jan's Eye Report Viewer Demo")
-    root.geometry("900x600")
-    root.configure(bg="#111111") # Dunkler Hintergrund für Cyber-Look
 
-    # Dummy-Daten für den DBManager erstellen
-    db_manager_instance = DBManager()
+def complex_log_spiral_points(
+    stream_hex: str,
+    scale: float = 16.0,
+    growth: float = 0.08,
+    step_angle: float = 0.42,
+) -> list[complex]:
+  """Bildet einen Hex-Stream (Base64 x Base16) auf eine logarithmische Spirale in C ab."""
+  points: list[complex] = []
+  growth_factor = cmath.exp(complex(growth, step_angle))
+  for idx, ch in enumerate(stream_hex):
+    nibble = int(ch, 16)
+    radius_mod = 0.65 + (nibble / 15.0) * 0.75
+    z = scale * radius_mod * (growth_factor ** (idx + 1))
+    points.append(z)
+  return points
 
-    viewer_plugin = JanEyeReportViewer()
-    frame = viewer_plugin.create_gui(root)
-    frame.pack(fill=tk.BOTH, expand=True)
 
-    # Initialen GUI-Update aufrufen
-    viewer_plugin.update_gui()
+class DomSpiralHashCanvas(ttk.Frame):
+  """Visualisiert DOM-Graphen, Base64xBase16-Farbcodes und QR-Logarithmus-Spirale."""
 
-    root.mainloop()
+  def __init__(
+      self, parent: tk.Misc, dom_graph: Any | None = None, **kwargs: Any
+  ) -> None:
+    super().__init__(parent, padding="8", **kwargs)
+    self.dom_graph = dom_graph or {
+        "tag": "div",
+        "attrs": {"id": "app-shell", "role": "main"},
+        "children": [
+            {"tag": "header", "attrs": {"class": "bar"}, "text": "v1rtu4lyz1um"},
+            {
+                "tag": "section",
+                "attrs": {"data-engine": "dom2orm2oop"},
+                "children": [
+                    {"tag": "node", "text": "QEMU"},
+                    {"tag": "node", "text": "Graph"},
+                ],
+            },
+        ],
+    }
+
+    top_bar = tk.Frame(self, bg="#161B22")
+    top_bar.pack(fill=tk.X, pady=(0, 6))
+
+    self.hash_label = tk.Label(
+        top_bar,
+        text="DOM Hash (B64xB16): -",
+        fg="#79C0FF",
+        bg="#161B22",
+        font=("Consolas", 9, "bold"),
+        anchor=tk.W,
+    )
+    self.hash_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6, pady=4)
+
+    render_btn = tk.Button(
+        top_bar,
+        text="Spirale neu rendern",
+        command=self.render_dom_graph,
+        bg="#238636",
+        fg="#FFFFFF",
+        font=("Consolas", 9, "bold"),
+        relief=tk.FLAT,
+        padx=8,
+        pady=3,
+    )
+    render_btn.pack(side=tk.RIGHT, padx=6, pady=4)
+
+    self.canvas = tk.Canvas(
+        self,
+        width=520,
+        height=320,
+        bg="#0D1117",
+        highlightthickness=1,
+        highlightbackground="#30363D",
+    )
+    self.canvas.pack(fill=tk.BOTH, expand=True)
+
+    self.render_dom_graph(self.dom_graph)
+
+  def _draw_qr_finder(
+      self, cx: float, cy: float, cell: float, accent: str
+  ) -> None:
+    """Zeichnet QR-artige Ausrichtungs-/Finder-Rahmen um die Spirale."""
+    outer = cell * 3.5
+    inner = cell * 1.4
+    self.canvas.create_rectangle(
+        cx - outer, cy - outer, cx + outer, cy + outer, outline=accent, width=2
+    )
+    self.canvas.create_rectangle(
+        cx - inner,
+        cy - inner,
+        cx + inner,
+        cy + inner,
+        fill=accent,
+        outline="",
+    )
+
+  def render_dom_graph(self, dom_graph: Any | None = None) -> dict[str, str]:
+    if dom_graph is not None:
+      self.dom_graph = dom_graph
+
+    info = hash_dom_graph_b64_b16(self.dom_graph)
+    b64_x_b16 = info["b64_x_b16_hex"]
+    self.hash_label.config(
+        text=(
+            f"B64: {info['base64'][:16]}... | "
+            f"B64xB16: {b64_x_b16[:20]}... ({len(b64_x_b16)} nibbles)"
+        )
+    )
+
+    self.canvas.delete("all")
+    w = int(self.canvas.winfo_reqwidth() or 520)
+    h = int(self.canvas.winfo_reqheight() or 320)
+
+    # Linke Hälfte: QR-Raster + logarithmische Spirale im komplexen Raum
+    qr_cx = w * 0.34
+    qr_cy = h * 0.50
+    cell = max(4.0, min(w, h) * 0.022)
+
+    # Leichter QR-Matrix-Rahmen (11x11 Zellen)
+    grid_n = 11
+    start_x = qr_cx - (grid_n * cell) / 2.0
+    start_y = qr_cy - (grid_n * cell) / 2.0
+    for r in range(grid_n):
+      for c in range(grid_n):
+        idx = (r * grid_n + c) % len(b64_x_b16)
+        nib = b64_x_b16[idx]
+        color = HEX_PALETTE[nib]
+        x0 = start_x + c * cell
+        y0 = start_y + r * cell
+        self.canvas.create_rectangle(
+            x0, y0, x0 + cell - 1, y0 + cell - 1, outline="#161B22", fill=""
+        )
+        if int(nib, 16) % 2 == 1:
+          self.canvas.create_oval(
+              x0 + 1, y0 + 1, x0 + cell - 1, y0 + cell - 1, fill=color, outline=""
+          )
+
+    lead_color = HEX_PALETTE[b64_x_b16[0]]
+    self._draw_qr_finder(
+        start_x + cell, start_y + cell, cell * 0.45, lead_color
+    )
+
+    # Logarithmische Spirale z(k) = Re(z) + i*Im(z)
+    points = complex_log_spiral_points(
+        b64_x_b16[:96],
+        scale=min(w, h) * 0.032,
+        growth=0.045,
+        step_angle=0.45,
+    )
+    coords: list[tuple[float, float, str]] = []
+    for z in points:
+      px = qr_cx + z.real
+      py = qr_cy - z.imag
+      coords.append((px, py, ""))
+
+    for idx, ch in enumerate(b64_x_b16[: len(points)]):
+      color = HEX_PALETTE[ch]
+      px, py, _ = coords[idx]
+      if idx > 0:
+        prev_x, prev_y, _ = coords[idx - 1]
+        self.canvas.create_line(
+            prev_x, prev_y, px, py, fill=color, width=2, smooth=True
+        )
+      dot_r = 2.5 + (int(ch, 16) / 15.0) * 3.0
+      self.canvas.create_oval(
+          px - dot_r,
+          py - dot_r,
+          px + dot_r,
+          py + dot_r,
+          fill=color,
+          outline="",
+      )
+
+    # Rechte Seite: Farbleiste der Base64 x Base16 Nibbles
+    swatch_x0 = w * 0.68
+    swatch_w = max(18.0, w * 0.26)
+    sample = b64_x_b16[:48]
+    step_y = max(4.0, (h - 24.0) / max(1, len(sample)))
+    self.canvas.create_text(
+        swatch_x0,
+        10,
+        text="Base64 x Base16 Palette",
+        fill="#8B949E",
+        font=("Consolas", 8),
+        anchor=tk.NW,
+    )
+    for i, ch in enumerate(sample):
+      y0 = 24.0 + i * step_y
+      col = HEX_PALETTE[ch]
+      self.canvas.create_rectangle(
+          swatch_x0, y0, swatch_x0 + swatch_w, y0 + step_y - 1, fill=col, outline=""
+      )
+      if i % 4 == 0:
+        self.canvas.create_text(
+            swatch_x0 + swatch_w + 6,
+            y0,
+            text=f"{ch} ({int(ch, 16):04b})",
+            fill="#C9D1D9",
+            font=("Consolas", 7),
+            anchor=tk.NW,
+        )
+
+    return info
