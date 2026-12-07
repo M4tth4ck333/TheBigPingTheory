@@ -1,33 +1,93 @@
-# Datei: api_server.py
-from flask import Flask, request, jsonify
-from engine import DurgaEngine, QemuVM # Annahme: Du hast deine Klassen modularisiert
+from __future__ import annotations
+
+import os
 import threading
+from typing import Any
+
+from engine import DurgaEngine, QemuVM
+from flask import Flask, jsonify, request
 
 app = Flask(__name__)
-# Die Engine global instanziieren
+
 durga_engine = DurgaEngine()
-# Beispiel-VM hinzufügen (Pfad anpassen!)
-# vm = QemuVM("bot1", "/pfad/zu/deinem/image.qcow2")
-# durga_engine.add_qemu_vm(vm)
+_vm_lock = threading.Lock()
+
+
+def _run_in_bg(fn: Any, *args: Any, **kwargs: Any) -> None:
+  def _guarded() -> None:
+    with _vm_lock:
+      fn(*args, **kwargs)
+
+  threading.Thread(target=_guarded, daemon=True).start()
+
+
+@app.route("/api/state", methods=["GET"])
+def get_state():
+  vms = [
+      {
+          "name": vm.name,
+          "is_running": vm.is_running(),
+          "memory": vm.memory,
+          "cpus": vm.cpus,
+          "net_mode": vm.net_mode,
+      }
+      for vm in durga_engine.qemu_vms
+  ]
+  return jsonify({
+      "status": "online",
+      "domain": os.getenv("V1RTU4LYZ1UM_DOMAIN", "v1rtu4lyz1um.local"),
+      "dlc_guard": os.getenv("APEXS_DLC_GUARD", "local-home-server-ready"),
+      "devices_count": len(durga_engine.devices),
+      "vms": vms,
+  })
+
 
 @app.route("/api/vms/start", methods=["POST"])
 def start_vms():
-    # Starte die VMs in einem separaten Thread, damit der API-Aufruf sofort zurückkehrt
-    threading.Thread(target=durga_engine.start_all_vms).start()
-    return jsonify({"status": "starting all vms"}), 202
+  payload = request.get_json(silent=True) or {}
+  target_name = payload.get("name")
+
+  if target_name:
+    vm = next(
+        (v for v in durga_engine.qemu_vms if v.name == target_name), None
+    )
+    if not vm:
+      return jsonify({"error": f"VM '{target_name}' nicht gefunden"}), 404
+    _run_in_bg(vm.start)
+    return jsonify({"status": "starting vm", "name": target_name}), 202
+
+  _run_in_bg(durga_engine.start_all_vms)
+  return jsonify({"status": "starting all vms"}), 202
+
 
 @app.route("/api/vms/stop", methods=["POST"])
 def stop_vms():
-    threading.Thread(target=durga_engine.stop_all_vms).start()
-    return jsonify({"status": "stopping all vms"}), 202
+  payload = request.get_json(silent=True) or {}
+  target_name = payload.get("name")
+
+  if target_name:
+    vm = next(
+        (v for v in durga_engine.qemu_vms if v.name == target_name), None
+    )
+    if not vm:
+      return jsonify({"error": f"VM '{target_name}' nicht gefunden"}), 404
+    _run_in_bg(vm.stop)
+    return jsonify({"status": "stopping vm", "name": target_name}), 202
+
+  _run_in_bg(durga_engine.stop_all_vms)
+  return jsonify({"status": "stopping all vms"}), 202
+
 
 @app.route("/api/vms/status", methods=["GET"])
 def get_vm_status():
-    status_list = [
-        {"name": vm.name, "is_running": vm.is_running()}
-        for vm in durga_engine.qemu_vms
-    ]
-    return jsonify(status_list)
+  status_list = [
+      {"name": vm.name, "is_running": vm.is_running()}
+      for vm in durga_engine.qemu_vms
+  ]
+  return jsonify(status_list)
+
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000)
+  host = os.getenv("API_SERVER_HOST", "127.0.0.1")
+  port = int(os.getenv("API_SERVER_PORT", "5000"))
+  app.run(host=host, port=port, debug=False, use_reloader=False)
